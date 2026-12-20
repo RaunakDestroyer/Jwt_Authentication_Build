@@ -43,14 +43,14 @@ public class AuthController {
 		return ResponseEntity.ok(service.refresh(request.getRefreshToken()));
 	}
 
-	/** Revokes the refresh token (and its whole rotation chain). Always 204, so it is safe to retry. */
+	/** Deletes the refresh token. Always 204, so it is safe to retry. */
 	@PostMapping("/logout")
 	public ResponseEntity<Void> logout(@Valid @RequestBody RefreshTokenRequest request) {
 		service.logout(request.getRefreshToken());
 		return ResponseEntity.noContent().build();
 	}
 
-	/** Requires a valid access token. Revokes every refresh token of the caller (all devices). */
+	/** Requires a valid access token. Deletes every refresh token of the caller (all devices). */
 	@PostMapping("/logout-all")
 	public ResponseEntity<Void> logoutAll(Authentication authentication) {
 		service.logoutAll(authentication.getName());

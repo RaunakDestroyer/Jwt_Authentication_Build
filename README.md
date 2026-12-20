@@ -1,16 +1,16 @@
 # JWT Authentication Service
 
 A stateless authentication and authorization REST API built with **Spring Boot 3, Spring Security 6 and MySQL**.
-It issues short-lived **JWT access tokens** and long-lived, **rotating refresh tokens** that are stored (hashed) server-side, so sessions can be revoked: something a plain JWT setup cannot do.
+It issues short-lived **JWT access tokens** and long-lived **refresh tokens** that are stored server-side, so sessions can be ended at logout: something a plain JWT setup cannot do.
 
 **Tech stack:** Java 17 · Spring Boot 3.4 · Spring Security · Spring Data JPA / Hibernate · MySQL · jjwt 0.11.5 · MapStruct · Lombok · Bean Validation · Maven
 
 ## Highlights
 
-- **Access + refresh token model** with **refresh token rotation** and **reuse detection** (a replayed token revokes the whole token family).
-- **Logout and revocation**: single-device logout, logout-all-devices, and automatic revocation when an admin changes a user's role.
+- **Access + refresh token model**: a short-lived JWT for API calls, and a database-backed refresh token to get a new JWT without logging in again.
+- **Logout**: single-device logout, logout-all-devices, and automatic logout when an admin changes a user's role.
 - **Role-based access control** (`USER`, `ADMIN`) enforced with `@PreAuthorize("hasRole('ADMIN')")`.
-- **Secure by default:** BCrypt password hashing, refresh tokens stored as SHA-256 hashes, secrets only via environment variables, server-side role assignment (no privilege escalation at signup), startup check that rejects a weak JWT secret.
+- **Secure by default:** BCrypt password hashing, secrets only via environment variables, server-side role assignment (no privilege escalation at signup), startup check that rejects a weak JWT secret.
 - **Clean layered design:** Controller → Service → Repository, DTOs + MapStruct, centralized exception handling with a consistent JSON error format (including 401/403 raised inside the security filter chain).
 
 ---
@@ -53,13 +53,13 @@ flowchart LR
 
 | | Access token | Refresh token |
 |---|---|---|
-| **Format** | JWT (signed, HS256) | Opaque random string (256 bits), **not** a JWT |
+| **Format** | JWT (signed, HS256) | Random UUID string, **not** a JWT |
 | **Lifetime** | 10 minutes (configurable) | 7 days (configurable) |
 | **Sent to** | Every API call: `Authorization: Bearer <token>` | Only `/auth/refresh` and `/auth/logout` |
-| **Stored server-side?** | No (stateless, verified by signature) | Yes, as a **SHA-256 hash** in `refresh_tokens` |
-| **Can be revoked?** | Not individually; it just expires quickly | Yes, instantly |
+| **Stored server-side?** | No (stateless, verified by signature) | Yes, in the `refresh_tokens` table (token, expiry date, user) |
+| **Can be revoked?** | Not individually; it just expires quickly | Yes, by deleting the row |
 
-**Why two?** A JWT is verified without a database lookup, which makes it fast and stateless, but it cannot be recalled before it expires. So the access token is kept very short-lived (a stolen one is useful for minutes), while the refresh token lives longer but is tracked in the database so it can be revoked, rotated and audited. The user stays logged in for days without a long-lived bearer credential floating around.
+**Why two?** A JWT is verified without a database lookup, which makes it fast and stateless, but it cannot be recalled before it expires. So the access token is kept very short-lived (a stolen one is useful for minutes), while the refresh token lives longer but is stored in the database so it can be deleted at logout. The user stays logged in for days without a long-lived bearer credential floating around.
 
 An access token carries these claims: `sub` (username), `userId`, `role`, `iat`, `exp`.
 
@@ -74,7 +74,7 @@ sequenceDiagram
     C->>A: POST /auth/login {username, password}
     A->>DB: load user
     A->>A: BCrypt verify password
-    A->>DB: save hash(refreshToken), new familyId
+    A->>DB: save refreshToken (UUID, expiryDate, user)
     A-->>C: 200 {accessToken, refreshToken, expiresIn}
 ```
 
@@ -93,9 +93,9 @@ sequenceDiagram
     Note over C,F: Invalid / expired token -> 401 (JSON)<br/>Valid token, wrong role -> 403 (JSON)
 ```
 
-### 4. Refresh with rotation
+### 4. Refresh
 
-When the access token expires (a `401`), the client calls `/auth/refresh`. **Every refresh returns a brand new refresh token and invalidates the old one.**
+When the access token expires (a `401`), the client calls `/auth/refresh` with its refresh token and gets a **new access token**. The refresh token itself stays the same until it expires (7 days) or the user logs out.
 
 ```mermaid
 sequenceDiagram
@@ -103,28 +103,27 @@ sequenceDiagram
     participant A as API
     participant DB as MySQL
 
-    C->>A: POST /auth/refresh {refreshToken: RT1}
-    A->>DB: find by hash(RT1) (row-locked)
-    alt RT1 valid and unused
-        A->>DB: mark RT1 revoked, save hash(RT2) in same family
-        A-->>C: 200 {new accessToken, refreshToken: RT2}
-    else RT1 expired or unknown
-        A-->>C: 401
-    else RT1 already revoked (REUSE)
-        A->>DB: revoke the ENTIRE family
-        A-->>C: 401 "reuse detected"
+    C->>A: POST /auth/refresh {refreshToken}
+    A->>DB: findByToken(refreshToken)
+    alt found and not expired
+        A-->>C: 200 {new accessToken, same refreshToken}
+    else not found
+        A-->>C: 401 "Invalid refresh token"
+    else expired
+        A->>DB: delete the token
+        A-->>C: 401 "Refresh token expired, please log in again"
     end
 ```
 
-**Reuse detection:** if an attacker steals `RT1` and uses it after the real user already rotated it, the server sees an already-revoked token. It assumes the chain is compromised and revokes every token in that family, which forces a fresh login. A row-level database lock stops two simultaneous requests from both rotating the same token.
+`RefreshTokenService` has just a few methods: `createRefreshToken(user)`, `findByToken(token)`, `verifyExpiration(token)`, `deleteToken(token)` and `deleteAllForUser(user)`.
 
-### 5. Logout and revocation
+### 5. Logout
 
 | Action | Endpoint | Effect |
 |---|---|---|
-| Log out this device | `POST /auth/logout` | Revokes the presented refresh token's whole family. Idempotent (always `204`). |
-| Log out everywhere | `POST /auth/logout-all` | Revokes all of the caller's refresh tokens. |
-| Role changed by admin | `PUT /admin/users/{id}/role` | Revokes that user's refresh tokens. |
+| Log out this device | `POST /auth/logout` | Deletes the presented refresh token. Idempotent (always `204`). |
+| Log out everywhere | `POST /auth/logout-all` | Deletes all of the caller's refresh tokens. |
+| Role changed by admin | `PUT /admin/users/{id}/role` | Deletes that user's refresh tokens, so they must log in again. |
 
 > **Honest limitation:** an already-issued access token stays valid until it expires (max 10 minutes), which is the standard trade-off of stateless JWTs. To reduce the window, keep the access lifetime short. Role changes still take effect immediately, because the filter reads the role from the database rather than trusting the token's `role` claim.
 
@@ -136,9 +135,9 @@ sequenceDiagram
 |---|---|---|---|
 | `POST` | `/auth/register` | Public | Create an account (always role `USER`). Returns `201`. |
 | `POST` | `/auth/login` | Public | Returns access token + refresh token. |
-| `POST` | `/auth/refresh` | Public (needs refresh token) | Rotates the refresh token, returns a new pair. |
-| `POST` | `/auth/logout` | Public (needs refresh token) | Revokes the refresh token family. `204`. |
-| `POST` | `/auth/logout-all` | Access token | Revokes all of the caller's refresh tokens. `204`. |
+| `POST` | `/auth/refresh` | Public (needs refresh token) | Checks the refresh token and returns a new access token (same refresh token). |
+| `POST` | `/auth/logout` | Public (needs refresh token) | Deletes the refresh token. `204`. |
+| `POST` | `/auth/logout-all` | Access token | Deletes all of the caller's refresh tokens. `204`. |
 | `GET` | `/auth/validate` | Header `Authorization: Bearer` | Validates an access token and returns the user (for other services). |
 | `GET` | `/users/me` | `USER` or `ADMIN` | Current user's profile. |
 | `GET` | `/admin/users` | `ADMIN` | List all users. |
@@ -149,7 +148,7 @@ sequenceDiagram
 | Code | Meaning |
 |---|---|
 | `400` | Validation failed or malformed body |
-| `401` | Missing/invalid/expired access token, bad credentials, bad/expired/reused refresh token |
+| `401` | Missing/invalid/expired access token, bad credentials, unknown/expired refresh token |
 | `403` | Authenticated but not allowed (e.g. a `USER` calling `/admin/**`) |
 | `404` | Resource not found |
 | `409` | Username already taken |
@@ -232,6 +231,8 @@ mvn spring-boot:run
 
 The API starts on `http://localhost:8081`. Tables (`user`, `refresh_tokens`) are created automatically.
 
+> **Upgrading from the old rotation version?** The `refresh_tokens` table changed shape, and `ddl-auto=update` does not drop old columns. Run `DROP TABLE refresh_tokens;` once before starting; Hibernate recreates it. (This only logs everyone out.)
+
 ### Creating the first admin
 
 Registration always creates a `USER`, so the first admin is promoted directly in the database. Register normally, then run:
@@ -259,14 +260,13 @@ curl.exe http://localhost:8081/users/me -H "Authorization: Bearer <accessToken>"
 # Admin-only endpoint as a USER -> 403
 curl.exe -i http://localhost:8081/admin/users -H "Authorization: Bearer <accessToken>"
 
-# Refresh (the old refresh token stops working)
+# Refresh -> new access token, same refresh token
 curl.exe -X POST http://localhost:8081/auth/refresh -H "Content-Type: application/json" `
   -d '{\"refreshToken\":\"<refreshToken>\"}'
 
-# Reuse the OLD refresh token again -> 401 and the whole family is revoked
-# Logout
+# Logout -> the refresh token is deleted; refreshing with it now returns 401
 curl.exe -X POST http://localhost:8081/auth/logout -H "Content-Type: application/json" `
-  -d '{\"refreshToken\":\"<latest refreshToken>\"}'
+  -d '{\"refreshToken\":\"<refreshToken>\"}'
 ```
 
 ---
@@ -284,7 +284,6 @@ curl.exe -X POST http://localhost:8081/auth/logout -H "Content-Type: application
    | `baseUrl` | `http://localhost:8081` |
    | `accessToken` | *(leave empty)* |
    | `refreshToken` | *(leave empty)* |
-   | `oldRefreshToken` | *(leave empty)* |
 
 4. Select `JWT Local` as the active environment.
 5. Create a **Collection** named `JWT Auth`. Open its **Authorization** tab, set the type to **Bearer Token** and the token to `{{accessToken}}`. Every request in the collection that is set to *Inherit auth from parent* will now send the current access token automatically.
@@ -300,12 +299,6 @@ pm.environment.set("accessToken", res.accessToken);
 pm.environment.set("refreshToken", res.refreshToken);
 ```
 
-Add this to the **Scripts → Pre-request** tab of the **Refresh** request, which remembers the token being replaced (used for the reuse-detection test):
-
-```javascript
-pm.environment.set("oldRefreshToken", pm.environment.get("refreshToken"));
-```
-
 ### 3. Requests, in order
 
 Run them top to bottom the first time.
@@ -317,7 +310,7 @@ Run them top to bottom the first time.
 | 3 | `GET {{baseUrl}}/users/me` | Inherit (Bearer) | none | `200`, your profile with role `USER` |
 | 4 | `GET {{baseUrl}}/auth/validate` | Inherit (Bearer) | none | `200`, same user data |
 | 5 | `GET {{baseUrl}}/admin/users` | Inherit (Bearer) | none | **`403`** (a `USER` is not allowed) |
-| 6 | `POST {{baseUrl}}/auth/refresh` | No Auth | `{"refreshToken":"{{refreshToken}}"}` | `200`, a **new** `accessToken` and `refreshToken`; the script saves them |
+| 6 | `POST {{baseUrl}}/auth/refresh` | No Auth | `{"refreshToken":"{{refreshToken}}"}` | `200`, a **new** `accessToken` and the **same** `refreshToken`; the script saves them |
 | 7 | `POST {{baseUrl}}/auth/logout-all` | Inherit (Bearer) | none | `204` |
 | 8 | `POST {{baseUrl}}/auth/logout` | No Auth | `{"refreshToken":"{{refreshToken}}"}` | `204` (safe to repeat) |
 
@@ -337,7 +330,7 @@ Then **log in again** (request 2) to get fresh tokens and run:
 |---|---|---|
 | `GET {{baseUrl}}/admin/users` | none | `200`, list of all users |
 | `GET {{baseUrl}}/users/me` | none | `200`, note your `id` for the next call |
-| `PUT {{baseUrl}}/admin/users/2/role` (use another user's id) | `{"role":"ADMIN"}` | `200`, user with the new role; that user's refresh tokens are revoked |
+| `PUT {{baseUrl}}/admin/users/2/role` (use another user's id) | `{"role":"ADMIN"}` | `200`, user with the new role; that user's refresh tokens are deleted |
 | `PUT {{baseUrl}}/admin/users/2/role` | `{"role":"USER"}` | `200`, user is a `USER` again |
 
 ### 5. Negative and security tests
@@ -355,8 +348,9 @@ These are good to demonstrate in an interview.
 | Wrong role | Call `/admin/users` as a `USER` | `403` |
 | Invalid role value | `PUT .../role` with `{"role":"SUPERUSER"}` | `400` |
 | Unknown user | `PUT /admin/users/99999/role` as admin | `404` |
-| **Refresh token reuse** | Do request 6 (refresh), then send `{"refreshToken":"{{oldRefreshToken}}"}` to `/auth/refresh` | `401` "reuse detected". Now the newest refresh token is revoked too, so refreshing with it also returns `401` and you must log in again |
-| Logout revokes | Log in, log out (request 8), then refresh with that same token | `401` |
+| Unknown refresh token | Send `{"refreshToken":"abc"}` to `/auth/refresh` | `401` "Invalid refresh token" |
+| Logout deletes the token | Log in, log out (request 8), then refresh with that same token | `401` |
+| Expired refresh token | Set `JWT_REFRESH_EXPIRATION_MS=10000` in `.env`, restart, log in, wait 11 seconds, call `/auth/refresh` | `401` "Refresh token expired, please log in again" (the row is deleted) |
 | Expired access token | Set `JWT_ACCESS_EXPIRATION_MS=10000` in `.env`, restart, log in, wait 11 seconds, call `/users/me` | `401`; then refresh to get a new access token and call it again for `200` |
 
 ### 6. Troubleshooting
@@ -391,8 +385,7 @@ src/main/java/com/jwtAuthenticationBuild
 | Decision | Reason |
 |---|---|
 | Short access token (10 min) | Limits the damage window of a stolen token |
-| Refresh tokens are opaque and hashed (SHA-256) | A database leak does not expose usable tokens; they can be revoked |
-| Rotation + reuse detection | A stolen refresh token is detected and the chain is killed |
+| Refresh tokens stored in the DB with an expiry date | They can be deleted at logout, unlike a JWT |
 | Role read from DB on each request | Demotions apply immediately, not after token expiry |
 | Role never accepted from the client at signup | Prevents self-promotion to `ADMIN` |
 | BCrypt, password max 72 chars | BCrypt ignores bytes past 72 |
@@ -404,6 +397,7 @@ src/main/java/com/jwtAuthenticationBuild
 
 - Unit and integration tests (JUnit 5, Mockito, Testcontainers)
 - Rate limiting / account lockout on `/auth/login`
+- Refresh token rotation + reuse detection, and storing tokens hashed instead of in plain text
 - Scheduled cleanup of expired refresh tokens
 - Dockerfile + docker-compose, OpenAPI/Swagger docs, CI pipeline
 - Asymmetric signing (RS256) so other services can verify tokens without the secret

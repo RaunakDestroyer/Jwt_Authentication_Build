@@ -10,6 +10,7 @@ import com.jwtAuthenticationBuild.DTO.LoginResponse;
 import com.jwtAuthenticationBuild.DTO.RegisterRequest;
 import com.jwtAuthenticationBuild.DTO.RegisterResponseDto;
 import com.jwtAuthenticationBuild.DTO.UserResponseDto;
+import com.jwtAuthenticationBuild.Entity.RefreshToken;
 import com.jwtAuthenticationBuild.Entity.Role;
 import com.jwtAuthenticationBuild.Entity.User;
 import com.jwtAuthenticationBuild.Exception.InvalidTokenException;
@@ -63,23 +64,24 @@ public class AuthService {
 		User user = repo.findByUsername(req.getUsername())
 				.orElseThrow(() -> new ResourceNotFoundException("User not found"));
 
-		return buildResponse(user, refreshTokens.createForLogin(user), "Login successful");
+		RefreshToken refreshToken = refreshTokens.createRefreshToken(user);
+		return buildResponse(user, refreshToken.getToken(), "Login successful");
 	}
 
-	/** Exchanges a valid refresh token for a new access token AND a new refresh token (rotation). */
-	public LoginResponse refresh(String refreshToken) {
-		RefreshTokenService.Rotation rotation = refreshTokens.rotate(refreshToken);
-		return buildResponse(rotation.user(), rotation.newRefreshToken(), "Token refreshed");
+	/** Checks the refresh token and returns a new access token. The same refresh token is returned. */
+	public LoginResponse refresh(String token) {
+		RefreshToken refreshToken = refreshTokens.verifyExpiration(refreshTokens.findByToken(token));
+		return buildResponse(refreshToken.getUser(), refreshToken.getToken(), "Token refreshed");
 	}
 
 	public void logout(String refreshToken) {
-		refreshTokens.revoke(refreshToken);
+		refreshTokens.deleteToken(refreshToken);
 	}
 
 	public void logoutAll(String username) {
 		User user = repo.findByUsername(username)
 				.orElseThrow(() -> new ResourceNotFoundException("User not found"));
-		refreshTokens.revokeAllForUser(user.getId());
+		refreshTokens.deleteAllForUser(user);
 	}
 
 	public UserResponseDto validate(String authorizationHeader) {

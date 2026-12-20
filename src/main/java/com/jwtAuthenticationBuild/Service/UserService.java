@@ -32,7 +32,7 @@ public class UserService {
 	}
 
 	/**
-	 * Changes a user's role. The user's refresh tokens are revoked so they must log in again;
+	 * Changes a user's role. The user's refresh tokens are deleted so they must log in again;
 	 * their current access token already follows the new role because the filter reloads the user from the DB.
 	 */
 	@Transactional
@@ -41,7 +41,7 @@ public class UserService {
 				.orElseThrow(() -> new ResourceNotFoundException("User not found with id " + id));
 		user.setRole(role.name());
 		repo.save(user);
-		refreshTokens.revokeAllForUser(id);
+		refreshTokens.deleteAllForUser(user);
 		return mapper.toUserResponseDto(user);
 	}
 }
